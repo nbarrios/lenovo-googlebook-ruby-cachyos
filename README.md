@@ -32,6 +32,8 @@ An experimental route to native **CachyOS on the Lenovo Googlebook 15 (Google Ru
 4. Install with `tools/native.py` and `tools/configure_cachyos.py` ([procedure](docs/cachyos-ruby.md#procedure-root-console-only-live-session)).
 5. After the first boot, run the audio, sensor and fingerprint installers. Kernel updates then go through `pacman -Syu` and `kernel_update.py commit`.
 
+**Prefer not to touch the internal drive?** An experimental alternative installs CachyOS onto a second, encrypted USB drive with `tools/native_usb.py`, and offers GNOME or niri + Noctalia as the desktop: see [Install CachyOS on an external USB drive](docs/usb-install.md).
+
 You need an advanced Linux workflow, a second computer, a dedicated live USB (16 GB or larger), separate recovery media, and an ext4 drive for private backups.
 
 ## How it boots

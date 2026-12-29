@@ -85,15 +85,34 @@ def kit(name):
     return found
 
 
+def locate_usb_disk(plan):
+    """A USB disk's /dev/sdX name changes between boots: find it again by its GPT disk GUID."""
+    import uuid
+    for node in sorted(Path('/sys/class/block').glob('sd*')):
+        if (node / 'partition').exists():
+            continue
+        try:
+            with Path('/dev', node.name).open('rb') as f:
+                f.seek(512 + 56)
+                raw = f.read(16)
+        except OSError:
+            continue
+        if len(raw) == 16 and str(uuid.UUID(bytes_le=raw)) == plan['disk_guid']:
+            return Path('/dev', node.name)
+    raise RuntimeError('The installation USB disk is not connected')
+
+
 def disk_and_gpt(root):
     plan = read_json(Path(root) / 'etc/asus-boot/install.json')
-    device = Path(plan['device'])
+    usb = plan.get('mode') == 'usb'
+    device = locate_usb_disk(plan) if usb else Path(plan['device'])
     size = int(output(['blockdev', '--getsize64', device]))
     with device.open('rb') as f:
         gpt = read_gpt(f, size)
     require(gpt.guid == plan['disk_guid'], 'Disk GUID differs from the installation record')
     names = {p['name'] for p in gpt.partitions()}
-    require({'factory_pvmfw_a', *NAMES} <= names, 'This disk has no committed boot set')
+    # An external install has no factory partitions to rename; the internal one must still have them.
+    require(set(NAMES) <= names and (usb or 'factory_pvmfw_a' in names), 'This disk has no committed boot set')
     return plan, device, gpt
 
 
@@ -212,10 +231,15 @@ def validate_candidate(cand, gpt, misc_part, misc_sector, workdir):
     return regions
 
 
-def check_initramfs(path):
+def check_initramfs(path, usb=False):
     listing = output(['lsinitcpio', path])
     require(all(x not in listing for x in ('avb-private', 'luks-header', '.nmconnection', 'authorized_keys')), 'Private file in initramfs')
-    require(all(x in listing for x in ('corebootdrm', 'encrypt', 'nvme')), 'Initramfs lacks framebuffer, encrypt or NVMe support')
+    # lsinitcpio lists module files, which use hyphens (usb-storage.ko). The xHCI driver is built into
+    # linux-cachyos, so it never appears. framebuffer-coreboot is the firmware framebuffer provider on
+    # every kernel; corebootdrm exists only on some (newer kernels bind simpledrm instead).
+    storage = ('usb-storage',) if usb else ('nvme',)
+    require(all(x in listing for x in ('framebuffer-coreboot', 'encrypt', *storage)),
+            'Initramfs lacks framebuffer, encrypt or ' + ('USB storage' if usb else 'NVMe') + ' support')
 
 
 def installed_system(power=False):
@@ -353,7 +377,7 @@ def stage(current, rebuild=False):
             shutil.copyfile(vmlinuz, boot_copy)
         initramfs = Path(CACHYOS_INITRAMFS)
         run(['mkinitcpio', '-c', '/etc/asus-boot/mkinitcpio.conf', '-k', new, '-g', initramfs])
-        check_initramfs(initramfs)
+        check_initramfs(initramfs, plan.get('mode') == 'usb')
         cmdline = Path('/etc/kernel/cmdline').read_text().strip()
         cand = state_dir / 'candidate'
         if cand.exists():
