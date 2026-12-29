@@ -11,6 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lapis.common import (ROOT, CACHYOS_INITRAMFS, CACHYOS_KERNEL, CACHYOS_KEY, board, output,
                           read_json, require, run, save_json, sha256)
 from tools.native import STATE, TARGET, current, mounted, checked_backup
+import tools.native_usb as native_usb
+if native_usb.active():
+    # Experimental: the plan targets an external USB disk (tools/native_usb.py).
+    current, mounted, checked_backup = native_usb.current, native_usb.mounted, native_usb.checked_backup
 from tools.configure_target import put, mask, chroot
 from tools.kernel_update import SYSTEM_FILES as KERNEL_FILES, TIMER as KERNEL_TIMER
 
@@ -64,6 +68,17 @@ def packages(args):
     require(re.fullmatch('[a-zA-Z0-9_-]+', args.keymap), 'Invalid console keymap')
     require(re.fullmatch('[a-z0-9][a-z0-9-]{0,62}', args.hostname), 'Invalid hostname')
     require(args.shell in ('/usr/bin/fish', '/bin/bash'), 'Shell must be /usr/bin/fish or /bin/bash')
+    require(args.min_password_length >= 1, 'Minimum password length must be at least 1')
+    for attempt in range(3):
+        password = getpass.getpass(f'New login/sudo password, at least {args.min_password_length} characters (may differ from disk password): ')
+        if len(password) < args.min_password_length or '\n' in password or '\0' in password:
+            print(f'Too short: use at least {args.min_password_length} characters.')
+        elif password != getpass.getpass('Repeat login password: '):
+            print('Passwords differ.')
+        else:
+            break
+    else:
+        require(False, 'No valid password after 3 attempts; nothing has been installed')
     probe = subprocess_ok(['curl', '-sfI', '--max-time', '15', 'https://cdn77.cachyos.org/repo/x86_64/cachyos/cachyos.db'])
     require(probe, 'No network: connect Wi-Fi with iwctl first')
     save_json(STATE / 'account.json', dict(user=args.user, name=args.name, timezone=args.timezone,
@@ -85,9 +100,6 @@ def packages(args):
         vmlinuz.write_bytes((modules / 'vmlinuz').read_bytes())
     require(sha256(vmlinuz) == sha256(modules / 'vmlinuz'), 'Installed /boot kernel differs from its module tree')
     chroot('useradd', '-m', '-s', args.shell, '-G', 'wheel', '-c', args.name, args.user)
-    password = getpass.getpass('New login/sudo password (may differ from disk password): ')
-    require(len(password) >= 12 and '\n' not in password and '\0' not in password, 'Use at least 12 characters')
-    require(password == getpass.getpass('Repeat login password: '), 'Passwords differ')
     chroot('chpasswd', input=(args.user + ':' + password + '\n').encode())
     del password
     chroot('passwd', '-l', 'root')
@@ -142,14 +154,18 @@ def configure(args):
     for name, text in KERNEL_FILES.items():
         put('/' + name, text)
     chroot('systemctl', 'enable', KERNEL_TIMER)
-    put('/etc/asus-boot/mkinitcpio.conf', (ROOT / 'assets/installed/mkinitcpio.conf').read_text())
+    usb = read_json(STATE / 'plan.json').get('mode') == 'usb'
+    conf = (ROOT / 'assets/installed' / ('mkinitcpio-usb.conf' if usb else 'mkinitcpio.conf')).read_text()
+    if not any((TARGET / 'usr/lib/modules' / release).glob('**/corebootdrm.ko*')):
+        conf = conf.replace(' corebootdrm', '')  # kernels where simpledrm is built in have no such module
+    put('/etc/asus-boot/mkinitcpio.conf', conf)
     save_json(TARGET / 'etc/asus-boot/install.json', p)
     (TARGET / 'etc/asus-boot/luks-header.bin').write_bytes((backup / 'luks-header.bin').read_bytes())
     (TARGET / 'etc/asus-boot/luks-header.bin').chmod(0o600)
     chroot('/usr/bin/mkinitcpio', '-c', '/etc/asus-boot/mkinitcpio.conf', '-k', release, '-g', CACHYOS_INITRAMFS)
     listing = output(['arch-chroot', TARGET, 'lsinitcpio', CACHYOS_INITRAMFS])
     require(all(x not in listing for x in ('avb-private', 'luks-header', '.nmconnection', 'authorized_keys')), 'Private file in initramfs')
-    require(all(x in listing for x in ('corebootdrm', 'encrypt')), 'Initramfs lacks framebuffer or encrypt support')
+    require(all(x in listing for x in ('framebuffer-coreboot', 'encrypt')), 'Initramfs lacks framebuffer or encrypt support')
     require((TARGET / CACHYOS_INITRAMFS.lstrip('/')).stat().st_size < 29 * 1024**2, 'Initramfs exceeds partition budget')
     chroot('chown', '-R', user + ':' + user, '/home/' + user)
     save_json(STATE / 'configured.json', dict(status='Configured; boot partitions not yet committed', distro='cachyos',
@@ -165,6 +181,7 @@ def main():
     q = subs.add_parser('packages'); q.add_argument('--user', required=True); q.add_argument('--name', required=True)
     q.add_argument('--timezone', required=True); q.add_argument('--keymap', default='us')
     q.add_argument('--hostname', default='googlebook'); q.add_argument('--shell', default='/usr/bin/fish')
+    q.add_argument('--min-password-length', type=int, default=12, help='minimum login/sudo password length (default 12)')
     q.set_defaults(fn=packages)
     q = subs.add_parser('configure'); q.set_defaults(fn=configure)
     a = p.parse_args(); a.fn(a)
